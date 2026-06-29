@@ -1,0 +1,6 @@
+{
+  "name": "Camera Timestamp",
+  "description": "A mobile camera timestamp application featuring live location maps, real-time compass heading, custom notes, and high-fidelity photo metadata overlays.",
+  "requestFramePermissions": ["camera", "geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

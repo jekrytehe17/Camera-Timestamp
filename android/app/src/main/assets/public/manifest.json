@@ -1,0 +1,31 @@
+{
+  "name": "Camera Timestamp Pro",
+  "short_name": "TimestampCam",
+  "description": "High-fidelity mobile camera timestamp app with live maps and compass overlays.",
+  "start_url": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#12131a",
+  "theme_color": "#12131a",
+  "categories": ["utilities", "photo"],
+  "icons": [
+    {
+      "src": "https://img.icons8.com/neon/512/experimental-camera-neon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "https://img.icons8.com/neon/192/experimental-camera-neon.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "https://img.icons8.com/neon/512/experimental-camera-neon.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

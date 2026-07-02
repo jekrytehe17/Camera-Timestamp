@@ -20,13 +20,19 @@ import {
   Upload, 
   Smartphone,
   Eye,
-  FileText
+  FileText,
+  Search
 } from "lucide-react";
 import { AnimatePresence, motion } from "motion/react";
 import { TimestampPhoto, GeocodedAddress, LocationCoords } from "./types";
 import { reverseGeocode, DEFAULT_LAT, DEFAULT_LNG, DEFAULT_ADDRESS, formatAddressLines } from "./utils/geo";
 import { stampPhoto, drawCompass } from "./utils/canvasRenderer";
+import { MiniMap } from "./components/MiniMap";
 import { savePhoto, getAllPhotos, deletePhoto, clearAllPhotos } from "./utils/db";
+import { Capacitor } from "@capacitor/core";
+import { Filesystem, Directory } from "@capacitor/filesystem";
+import { Share } from "@capacitor/share";
+import { Media } from "@capacitor-community/media";
 
 // Simulated scene options for desktop testing or camera blockages
 const SIMULATED_SCENES = [
@@ -70,9 +76,49 @@ const SIMULATED_SCENES = [
   }
 ];
 
+// Helper to get date & time input strings from a timestamp and offset
+function getLocalDateTimeStrings(timestamp: number, offsetMinutes: number) {
+  const shiftedMs = timestamp + (offsetMinutes * 60000);
+  const d = new Date(shiftedMs);
+  const pad = (n: number) => n.toString().padStart(2, "0");
+  const dateStr = `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  const timeStr = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}`;
+  return { dateStr, timeStr };
+}
+
+// Helper to convert date, time input strings and timezone offset back to absolute epoch milliseconds
+function parseCustomDateTimeToEpoch(dateStr: string, timeStr: string, offsetMinutes: number) {
+  if (!dateStr) return Date.now();
+  const [year, month, day] = dateStr.split("-").map(Number);
+  
+  let hours = 0;
+  let minutes = 0;
+  let seconds = 0;
+  if (timeStr) {
+    const parts = timeStr.split(":");
+    hours = Number(parts[0] || 0);
+    minutes = Number(parts[1] || 0);
+    seconds = Number(parts[2] || 0);
+  }
+  
+  const utcEpoch = Date.UTC(year, month - 1, day, hours, minutes, seconds);
+  return utcEpoch - (offsetMinutes * 60000);
+}
+
+const POPULAR_TIMEZONES = [
+  { name: "GMT+07:00 (WIB / Western Indonesia)", offset: 420 },
+  { name: "GMT+08:00 (WITA / Central Indonesia)", offset: 480 },
+  { name: "GMT+09:00 (WIT / Tokyo / Eastern Indonesia)", offset: 540 },
+  { name: "GMT+00:00 (UTC / Western Europe)", offset: 0 },
+  { name: "GMT+01:00 (CET / Central Europe)", offset: 60 },
+  { name: "GMT+05:30 (IST / India)", offset: 330 },
+  { name: "GMT-05:00 (EST / Eastern Time US)", offset: -300 },
+  { name: "GMT-08:00 (PST / Pacific Time US)", offset: -480 }
+];
+
 export default function App() {
   // Navigation & UI States
-  const [activeTab, setActiveTab] = useState<"camera" | "gallery" | "settings" | "docs">("camera");
+  const [activeTab, setActiveTab] = useState<"camera" | "gallery" | "settings">("camera");
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [shutterFlash, setShutterFlash] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
@@ -95,11 +141,16 @@ export default function App() {
   const [addressLoading, setAddressLoading] = useState(false);
   const [customNote, setCustomNote] = useState<string>("Abesensi");
   const [liveTime, setLiveTime] = useState<number>(Date.now());
+  const [isCustomDateTime, setIsCustomDateTime] = useState<boolean>(false);
+  const [customTimezoneOffset, setCustomTimezoneOffset] = useState<number>(-new Date().getTimezoneOffset());
+  const [customDateInput, setCustomDateInput] = useState<string>("");
+  const [customTimeInput, setCustomTimeInput] = useState<string>("");
+  const [customTimeDifference, setCustomTimeDifference] = useState<number>(0);
   const [gpsAccuracy, setGpsAccuracy] = useState<number | null>(null);
   
   // Manual Coordinate Overrides
-  const [manualLat, setManualLat] = useState<string>(DEFAULT_LAT.toString());
-  const [manualLng, setManualLng] = useState<string>(DEFAULT_LNG.toString());
+  const [manualLocationInput, setManualLocationInput] = useState<string>(`${DEFAULT_LAT.toString()}, ${DEFAULT_LNG.toString()}`);
+  const [searchLoading, setSearchLoading] = useState(false);
   const [isManualLocation, setIsManualLocation] = useState(false);
 
   // App Settings / Config
@@ -109,31 +160,64 @@ export default function App() {
   // Gallery state
   const [savedPhotos, setSavedPhotos] = useState<TimestampPhoto[]>([]);
   const [selectedPhoto, setSelectedPhoto] = useState<TimestampPhoto | null>(null);
+  const [photoToDeleteId, setPhotoToDeleteId] = useState<string | null>(null);
+  const [sharingPhoto, setSharingPhoto] = useState<TimestampPhoto | null>(null);
+  const [clipboardCopyStatus, setClipboardCopyStatus] = useState<"idle" | "copying" | "success" | "error">("idle");
 
   // Compass state
   const [isCompassAvailable, setIsCompassAvailable] = useState(false);
 
-  // Initialize sensors, timers, and load saved photos
+  // Initialize custom date/time inputs once on mount
   useEffect(() => {
-    // 1. Clock timer
-    const interval = setInterval(() => {
-      setLiveTime(Date.now());
-    }, 1000);
+    const { dateStr, timeStr } = getLocalDateTimeStrings(Date.now(), customTimezoneOffset);
+    setCustomDateInput(dateStr);
+    setCustomTimeInput(timeStr);
+  }, []);
 
-    // 2. Load Gallery from DB
+  // Dedicated ticking clock timer that adapts to custom date-time selections
+  useEffect(() => {
+    const interval = setInterval(() => {
+      if (isCustomDateTime) {
+        setLiveTime(Date.now() + customTimeDifference);
+      } else {
+        setLiveTime(Date.now());
+      }
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [isCustomDateTime, customTimeDifference]);
+
+  // Initialize sensors and load saved photos
+  useEffect(() => {
+    // 1. Load Gallery from DB
     refreshGallery();
 
-    // 3. Set up Geolocation Tracker
+    // 2. Set up Geolocation Tracker
     let geoWatchId: number | null = null;
     if ("geolocation" in navigator) {
+      // Fetch initial position immediately for faster startup live address load
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          if (!isManualLocation) {
+            setLatitude(pos.coords.latitude);
+            setLongitude(pos.coords.longitude);
+            setGpsAccuracy(pos.coords.accuracy);
+            setManualLocationInput(`${pos.coords.latitude.toFixed(6)}, ${pos.coords.longitude.toFixed(6)}`);
+          }
+        },
+        (err) => {
+          console.warn("Initial quick geolocation fetch error:", err);
+        },
+        { enableHighAccuracy: true, timeout: 5000, maximumAge: 0 }
+      );
+
+      // Watch for any continuous GPS coordinates updates
       geoWatchId = navigator.geolocation.watchPosition(
         (pos) => {
           if (!isManualLocation) {
             setLatitude(pos.coords.latitude);
             setLongitude(pos.coords.longitude);
             setGpsAccuracy(pos.coords.accuracy);
-            setManualLat(pos.coords.latitude.toFixed(6));
-            setManualLng(pos.coords.longitude.toFixed(6));
+            setManualLocationInput(`${pos.coords.latitude.toFixed(6)}, ${pos.coords.longitude.toFixed(6)}`);
           }
         },
         (err) => {
@@ -143,7 +227,7 @@ export default function App() {
       );
     }
 
-    // 4. Set up Real Device Compass Heading (deviceorientation)
+    // 3. Set up Real Device Compass Heading (deviceorientation)
     const handleOrientation = (e: DeviceOrientationEvent) => {
       // webkitCompassHeading is iOS specific, standard alpha is 0 to 360 CCW
       const headingVal = (e as any).webkitCompassHeading || (e.alpha !== null ? 360 - e.alpha : null);
@@ -156,7 +240,6 @@ export default function App() {
     window.addEventListener("deviceorientation", handleOrientation);
 
     return () => {
-      clearInterval(interval);
       if (geoWatchId !== null) {
         navigator.geolocation.clearWatch(geoWatchId);
       }
@@ -173,6 +256,9 @@ export default function App() {
         const addrData = await reverseGeocode(latitude, longitude);
         if (active) {
           setAddress(addrData);
+          if (isManualLocation && addrData.displayName) {
+            setManualLocationInput(addrData.displayName);
+          }
         }
       } catch (e) {
         console.error(e);
@@ -186,7 +272,7 @@ export default function App() {
     return () => {
       active = false;
     };
-  }, [latitude, longitude]);
+  }, [latitude, longitude, isManualLocation]);
 
   // Start Camera Stream
   useEffect(() => {
@@ -197,6 +283,14 @@ export default function App() {
     }
     return () => stopCamera();
   }, [activeTab, facingMode, cameraResolution]);
+
+  // Bulletproof binding of stream to video element
+  useEffect(() => {
+    if (videoRef.current && stream) {
+      videoRef.current.srcObject = stream;
+      videoRef.current.play().catch((e) => console.log("Video auto-play blocked or interrupted:", e));
+    }
+  }, [stream]);
 
   async function startCamera() {
     stopCamera();
@@ -220,6 +314,7 @@ export default function App() {
       setStream(mediaStream);
       if (videoRef.current) {
         videoRef.current.srcObject = mediaStream;
+        videoRef.current.play().catch((e) => console.log("Initial video play interrupted:", e));
       }
       setHasCameraAccess(true);
     } catch (err) {
@@ -251,9 +346,9 @@ export default function App() {
     setLatitude(scene.lat);
     setLongitude(scene.lng);
     setCustomNote(scene.note);
-    setManualLat(scene.lat.toFixed(6));
-    setManualLng(scene.lng.toFixed(6));
+    setManualLocationInput(`${scene.lat.toFixed(6)}, ${scene.lng.toFixed(6)}`);
     setCustomBackdropUrl(null); // Clear custom uploads when choosing default presets
+    setIsManualLocation(true); // Enable manual coordinates override to prevent GPS watch overwriting
   }
 
   // Handle file select for testing overlays on any photo
@@ -357,8 +452,23 @@ export default function App() {
         throw new Error("No source captured");
       }
 
+      // Capture raw base image data URL (without overlays) for UI display matching camera viewport
+      let baseImageUri = "";
+      if (sourceElement instanceof HTMLVideoElement) {
+        const tempCanvas = document.createElement("canvas");
+        tempCanvas.width = sourceElement.videoWidth || 1080;
+        tempCanvas.height = sourceElement.videoHeight || 1440;
+        const tempCtx = tempCanvas.getContext("2d");
+        if (tempCtx) {
+          tempCtx.drawImage(sourceElement, 0, 0, tempCanvas.width, tempCanvas.height);
+          baseImageUri = tempCanvas.toDataURL("image/jpeg", 0.9);
+        }
+      } else if (sourceElement instanceof HTMLCanvasElement) {
+        baseImageUri = sourceElement.toDataURL("image/jpeg", 0.9);
+      }
+
       // Stamp overlays onto photograph
-      const timestampNow = Date.now();
+      const timestampNow = liveTime;
       const stampedImage = await stampPhoto(sourceElement, {
         latitude,
         longitude,
@@ -366,6 +476,7 @@ export default function App() {
         address,
         customNote,
         timestamp: timestampNow,
+        timezoneOffset: customTimezoneOffset,
       });
 
       // Assemble photo model
@@ -378,6 +489,7 @@ export default function App() {
         address,
         customNote,
         stampedImageUri: stampedImage,
+        baseImageUri,
       };
 
       // Save to DB
@@ -395,65 +507,340 @@ export default function App() {
     }
   }
 
-  // Trigger download of physical file
-  function downloadPhotoFile(photo: TimestampPhoto) {
-    const link = document.createElement("a");
-    link.href = photo.stampedImageUri;
-    
-    // Format descriptive filename
+  // Trigger download/save of physical file
+  async function downloadPhotoFile(photo: TimestampPhoto) {
     const dateStr = new Date(photo.timestamp).toISOString().replace(/[:.]/g, "-");
-    link.download = `timestamp_${dateStr}_${photo.latitude.toFixed(4)}_${photo.longitude.toFixed(4)}.jpg`;
-    
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
+    const fileName = `timestamp_${dateStr}_${photo.latitude.toFixed(4)}_${photo.longitude.toFixed(4)}.jpg`;
+
+    if (Capacitor.isNativePlatform()) {
+      try {
+        const base64Data = photo.stampedImageUri.split(",")[1];
+
+        // 1. Write file to Cache directory
+        const cacheFile = await Filesystem.writeFile({
+          path: fileName,
+          data: base64Data,
+          directory: Directory.Cache,
+        });
+
+        // 2. Resolve or create Album Identifier for Android
+        let albumIdentifier: string | undefined = undefined;
+        try {
+          const { albums } = await Media.getAlbums();
+          const targetAlbum = albums.find(a => a.name === "Timestamp Camera");
+          if (targetAlbum) {
+            albumIdentifier = targetAlbum.identifier;
+          } else {
+            await Media.createAlbum({ name: "Timestamp Camera" });
+            const updated = await Media.getAlbums();
+            const createdAlbum = updated.albums.find(a => a.name === "Timestamp Camera");
+            if (createdAlbum) {
+              albumIdentifier = createdAlbum.identifier;
+            }
+          }
+        } catch (albumErr) {
+          console.warn("Could not find or create Timestamp Camera album, saving to default:", albumErr);
+        }
+
+        // 3. Save file directly to device's native gallery using @capacitor-community/media
+        await Media.savePhoto({
+          path: cacheFile.uri,
+          albumIdentifier,
+        });
+
+        alert("Success! Photo saved directly to your Gallery Album 'Timestamp Camera'.");
+      } catch (mediaErr: any) {
+        console.warn("Failed to save to gallery using Media plugin, trying direct Filesystem write to Documents:", mediaErr);
+        
+        // Fallback 1: Direct write to Documents folder
+        try {
+          const base64Data = photo.stampedImageUri.split(",")[1];
+          // Ensure storage permissions
+          try {
+            const perm = await Filesystem.checkPermissions();
+            if (perm.publicStorage !== "granted") {
+              await Filesystem.requestPermissions();
+            }
+          } catch (permError) {
+            console.error("Storage permission check failed:", permError);
+          }
+
+          const writeResult = await Filesystem.writeFile({
+            path: fileName,
+            data: base64Data,
+            directory: Directory.Documents,
+          });
+
+          alert(`Photo saved to Documents successfully!\nFilename: ${fileName}`);
+        } catch (fileErr: any) {
+          console.error("Failed to write to Documents, trying native Share dialog fallback:", fileErr);
+          
+          // Fallback 2: Share sheet (which has a "Save Image" native action built-in)
+          try {
+            const base64Data = photo.stampedImageUri.split(",")[1];
+            const cacheFile = await Filesystem.writeFile({
+              path: fileName,
+              data: base64Data,
+              directory: Directory.Cache,
+            });
+
+            await Share.share({
+              title: "Save Timestamp Photo",
+              text: `Camera Timestamp photo: ${photo.customNote || ""}`,
+              url: cacheFile.uri,
+              dialogTitle: "Save / Share Stamped Photo"
+            });
+          } catch (shareErr: any) {
+            console.error("All save fallbacks failed:", shareErr);
+            alert(`Failed to save photo: ${mediaErr?.message || mediaErr}`);
+          }
+        }
+      }
+    } else {
+      // Standard web browser download fallback
+      const link = document.createElement("a");
+      link.href = photo.stampedImageUri;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    }
   }
 
-  // Delete specific photo
+  // Delete specific photo (triggers iframe-safe confirmation modal)
   async function handleDeletePhoto(id: string) {
-    if (confirm("Are you sure you want to delete this photo from your gallery?")) {
-      await deletePhoto(id);
-      setSelectedPhoto(null);
+    setPhotoToDeleteId(id);
+  }
+
+  async function confirmDeletePhoto() {
+    if (photoToDeleteId) {
+      await deletePhoto(photoToDeleteId);
+      if (selectedPhoto?.id === photoToDeleteId) {
+        setSelectedPhoto(null);
+      }
+      setPhotoToDeleteId(null);
       refreshGallery();
     }
   }
 
   // Handle native share
   async function sharePhotoFile(photo: TimestampPhoto) {
-    try {
-      const res = await fetch(photo.stampedImageUri);
-      const blob = await res.blob();
-      const file = new File([blob], `timestamp_${photo.timestamp}.jpg`, { type: "image/jpeg" });
-      
-      if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
-        await navigator.share({
-          files: [file],
-          title: "Camera Timestamp Photo",
-          text: `Stamped Check-in: ${photo.customNote} at ${photo.address.displayName}`
+    const dateStr = new Date(photo.timestamp).toISOString().replace(/[:.]/g, "-");
+    const fileName = `timestamp_${dateStr}.jpg`;
+
+    if (Capacitor.isNativePlatform()) {
+      try {
+        const base64Data = photo.stampedImageUri.split(",")[1];
+        const cacheFile = await Filesystem.writeFile({
+          path: fileName,
+          data: base64Data,
+          directory: Directory.Cache,
         });
-      } else {
-        // Fallback to copying data URI to clipboard
+
+        await Share.share({
+          title: "Camera Timestamp Photo",
+          text: `Stamped Check-in: ${photo.customNote || ""} at ${photo.address.displayName}`,
+          url: cacheFile.uri,
+          dialogTitle: "Share Timestamped Photo"
+        });
+      } catch (err: any) {
+        console.error("Native share failed:", err);
+        alert(`Could not share photo: ${err?.message || err}`);
+      }
+    } else {
+      // Web browser sharing fallback
+      try {
+        const res = await fetch(photo.stampedImageUri);
+        const blob = await res.blob();
+        const file = new File([blob], fileName, { type: "image/jpeg" });
+        
+        if (navigator.share && navigator.canShare && navigator.canShare({ files: [file] })) {
+          await navigator.share({
+            files: [file],
+            title: "Camera Timestamp Photo",
+            text: `Stamped Check-in: ${photo.customNote} at ${photo.address.displayName}`
+          });
+        } else {
+          // Fallback to copying data URI to clipboard
+          await navigator.clipboard.writeText(photo.stampedImageUri);
+          alert("Full image Base64 data copied to clipboard! You can paste it into any web messenger.");
+        }
+      } catch (err) {
+        console.warn("Share failed:", err);
         await navigator.clipboard.writeText(photo.stampedImageUri);
-        alert("Full image Base64 data copied to clipboard! You can paste it into any web messenger.");
+        alert("Image data URL copied to clipboard!");
+      }
+    }
+  }
+
+  // Copy stamped JPEG image to clipboard as PNG for easy pasting into WhatsApp / Instagram
+  async function copyImageToClipboard(imageUri: string): Promise<boolean> {
+    setClipboardCopyStatus("copying");
+    try {
+      const response = await fetch(imageUri);
+      const blob = await response.blob();
+      
+      // Convert to PNG on a canvas (clipboard API has best support for PNG format)
+      const img = new Image();
+      img.src = imageUri;
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error("Failed to load image for clipboard conversion"));
+      });
+      
+      const canvas = document.createElement("canvas");
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) throw new Error("Canvas context is unavailable");
+      
+      ctx.drawImage(img, 0, 0);
+      const pngDataUrl = canvas.toDataURL("image/png");
+      const pngRes = await fetch(pngDataUrl);
+      const pngBlob = await pngRes.blob();
+      
+      await navigator.clipboard.write([
+        new ClipboardItem({
+          "image/png": pngBlob
+        })
+      ]);
+      setClipboardCopyStatus("success");
+      setTimeout(() => setClipboardCopyStatus("idle"), 3000);
+      return true;
+    } catch (err) {
+      console.error("Image clipboard copy failed:", err);
+      // Fallback to text copy
+      try {
+        await navigator.clipboard.writeText(imageUri);
+        setClipboardCopyStatus("success");
+        setTimeout(() => setClipboardCopyStatus("idle"), 3000);
+        return true;
+      } catch (innerErr) {
+        setClipboardCopyStatus("error");
+        setTimeout(() => setClipboardCopyStatus("idle"), 3000);
+        return false;
+      }
+    }
+  }
+
+  // Helper to parse coordinates from text or Google Maps URLs
+  function parseLocationInput(inputStr: string): { lat: number; lng: number } | null {
+    const s = inputStr.trim();
+    if (!s) return null;
+
+    // 1. Google Maps @lat,lng format
+    const googleMapsRegex = /@(-?\d+\.\d+),(-?\d+\.\d+)/;
+    const matchGeo = s.match(googleMapsRegex);
+    if (matchGeo) {
+      const lat = parseFloat(matchGeo[1]);
+      const lng = parseFloat(matchGeo[2]);
+      if (!isNaN(lat) && !isNaN(lng)) {
+        return { lat, lng };
+      }
+    }
+
+    // 2. Query parameters q=lat,lng or ll=lat,lng or query=lat,lng
+    const qRegex = /[?&](?:q|ll|query)=(-?\d+\.\d+),(-?\d+\.\d+)/;
+    const matchQ = s.match(qRegex);
+    if (matchQ) {
+      const lat = parseFloat(matchQ[1]);
+      const lng = parseFloat(matchQ[2]);
+      if (!isNaN(lat) && !isNaN(lng)) {
+        return { lat, lng };
+      }
+    }
+
+    // 3. Simple comma or space separated coords (e.g. "-5.462742, 122.610534")
+    const simpleCoordsRegex = /^\s*(-?\d+\.\d+)\s*[\s,]\s*(-?\d+\.\d+)\s*$/;
+    const matchSimple = s.match(simpleCoordsRegex);
+    if (matchSimple) {
+      const lat = parseFloat(matchSimple[1]);
+      const lng = parseFloat(matchSimple[2]);
+      if (!isNaN(lat) && !isNaN(lng)) {
+        return { lat, lng };
+      }
+    }
+
+    return null;
+  }
+
+  // OpenStreetMap Nominatim Live geocoding place search
+  async function handleSearchLocation(query: string) {
+    const q = query.trim();
+    if (!q) {
+      alert("Please enter a location or address to search.");
+      return;
+    }
+
+    // If query looks like coordinates or google maps URL, parse it instead of searching
+    const parsed = parseLocationInput(q);
+    if (parsed) {
+      setLatitude(parsed.lat);
+      setLongitude(parsed.lng);
+      setIsManualLocation(true);
+      alert(`Custom coordinates applied successfully!\nLatitude: ${parsed.lat}\nLongitude: ${parsed.lng}`);
+      return;
+    }
+
+    setSearchLoading(true);
+    try {
+      const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&q=${encodeURIComponent(q)}&limit=1&addressdetails=1`, {
+        headers: {
+          "Accept-Language": "id,en"
+        }
+      });
+      const data = await res.json();
+      if (data && data.length > 0) {
+        const first = data[0];
+        const latVal = parseFloat(first.lat);
+        const lngVal = parseFloat(first.lon);
+        
+        setLatitude(latVal);
+        setLongitude(lngVal);
+        setIsManualLocation(true);
+
+        // Populate display address directly with returned address components
+        const addr = first.address || {};
+        setAddress({
+          displayName: first.display_name,
+          road: addr.road || addr.pedestrian || addr.suburb || "",
+          suburb: addr.suburb || addr.neighbourhood || addr.village || "",
+          city: addr.city || addr.town || addr.municipality || addr.county || "",
+          state: addr.state || "",
+          country: addr.country || ""
+        });
+        
+        // Update input field to show formatted display name or coordinates
+        setManualLocationInput(first.display_name);
+        alert(`Location found!\nApplied: ${first.display_name}`);
+      } else {
+        alert("Could not find any location matching that name. Try a more specific place, city, or coordinates.");
       }
     } catch (err) {
-      console.warn("Share failed:", err);
-      // Fallback
-      await navigator.clipboard.writeText(photo.stampedImageUri);
-      alert("Image data URL copied to clipboard!");
+      console.error("Geocoding search failed:", err);
+      alert("Geocoding search failed. Please check your network connection.");
+    } finally {
+      setSearchLoading(false);
     }
   }
 
   // Manual Coordinates Override Submit
   function applyManualCoords() {
-    const latNum = parseFloat(manualLat);
-    const lngNum = parseFloat(manualLng);
-    if (!isNaN(latNum) && !isNaN(lngNum) && latNum >= -90 && latNum <= 90 && lngNum >= -180 && lngNum <= 180) {
-      setLatitude(latNum);
-      setLongitude(lngNum);
+    const input = manualLocationInput.trim();
+    if (!input) {
+      alert("Please enter coordinates or a Google Maps link.");
+      return;
+    }
+
+    const parsed = parseLocationInput(input);
+    if (parsed) {
+      setLatitude(parsed.lat);
+      setLongitude(parsed.lng);
       setIsManualLocation(true);
+      alert(`Applied custom coordinates:\nLatitude: ${parsed.lat}\nLongitude: ${parsed.lng}`);
     } else {
-      alert("Please enter valid latitude (-90 to 90) and longitude (-180 to 180)");
+      // If it doesn't parse directly, let's treat it as a location query and search it
+      handleSearchLocation(input);
     }
   }
 
@@ -475,13 +862,11 @@ export default function App() {
         <div className="flex justify-between items-center px-6 pt-3.5 pb-2 text-[11px] font-medium tracking-tight bg-zinc-950 text-zinc-400 select-none z-40 border-b border-zinc-900">
           <div className="flex items-center gap-1.5 font-mono">
             <Clock className="w-3.5 h-3.5 text-zinc-400" />
-            <span className="text-zinc-200">{new Date(liveTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
+            <span className="text-zinc-200">{new Date(liveTime + (customTimezoneOffset * 60000)).toLocaleTimeString([], { timeZone: "UTC", hour: '2-digit', minute: '2-digit', second: '2-digit' })}</span>
           </div>
           <div className="px-2.5 py-0.5 rounded bg-white text-black font-bold text-[9px] uppercase tracking-tighter">
-            {activeTab === "camera" && "4K • LIVE"}
             {activeTab === "gallery" && "GALLERY"}
             {activeTab === "settings" && "CONTROLS"}
-            {activeTab === "docs" && "APK GUIDE"}
           </div>
           <div className="flex items-center gap-2">
             <span className="text-[10px] font-mono font-medium text-zinc-500 uppercase tracking-wider">● ONLINE</span>
@@ -515,78 +900,39 @@ export default function App() {
 
               {/* LIVE VIEWFINDER SCREEN */}
               <div className="flex-1 relative bg-black flex items-center justify-center overflow-hidden">
-                {hasCameraAccess ? (
+                {/* Render the video tag if access is not explicitly denied */}
+                {hasCameraAccess !== false && (
                   <video 
                     ref={videoRef}
                     autoPlay 
                     playsInline 
                     muted
-                    className="w-full h-full object-cover"
+                    className={`w-full h-full object-cover transition-opacity duration-300 ${hasCameraAccess === null ? "opacity-0 absolute pointer-events-none" : "opacity-100"}`}
                   />
-                ) : (
-                  // BEAUTIFUL SIMULATED VIEWPORT BACKDROP
+                )}
+
+                {/* Render the placeholder/backdrop when access is denied or still checking */}
+                {(hasCameraAccess === false || hasCameraAccess === null) && (
                   <div className="absolute inset-0 w-full h-full bg-cover bg-center transition-all duration-500 overflow-hidden"
                     style={{ backgroundImage: `url(${customBackdropUrl || SIMULATED_SCENES[selectedSceneIndex].url})` }}
                   >
-                    <div className="absolute inset-0 bg-black/10"></div>
-                    <div className="absolute top-4 right-4 bg-black/75 backdrop-blur-md text-zinc-300 border border-zinc-800 px-2.5 py-1 rounded text-[10px] font-mono flex items-center gap-1.5">
-                      <span className="w-1.5 h-1.5 rounded-full bg-red-500"></span>
-                      <span>{customBackdropUrl ? "UPLOADED SOURCE" : `SCENE: ${SIMULATED_SCENES[selectedSceneIndex].name}`}</span>
+                    <div className="absolute inset-0 bg-black/40 backdrop-blur-sm flex flex-col items-center justify-center gap-3">
+                      {hasCameraAccess === null ? (
+                        <>
+                          <div className="w-8 h-8 border-2 border-white/20 border-t-white rounded-full animate-spin"></div>
+                          <span className="text-[10px] text-zinc-300 font-bold uppercase tracking-wider">Starting Camera Stream...</span>
+                        </>
+                      ) : (
+                        <>
+                        </>
+                      )}
                     </div>
                   </div>
                 )}
 
-                {/* 1. Compass Overlay (Top-Left) */}
-                <div className="absolute top-4 left-4 z-20">
-                  <div className="w-[110px] h-[110px] relative">
-                    <canvas 
-                      id="live-compass-canvas"
-                      width="150"
-                      height="150"
-                      className="w-full h-full drop-shadow-lg"
-                      ref={(canvas) => {
-                        if (canvas) {
-                          const ctx = canvas.getContext("2d");
-                          if (ctx) {
-                            ctx.clearRect(0, 0, 150, 150);
-                            drawCompass(ctx, 75, 75, 68, heading);
-                          }
-                        }
-                      }}
-                    />
-                  </div>
-                </div>
-
-                {/* 2. Mini Map Overlay (Bottom-Right) */}
-                <div className="absolute bottom-4 right-4 z-20 overflow-hidden w-[140px] h-[140px] border border-white/20 rounded shadow-lg bg-zinc-900 flex flex-col items-center justify-center">
-                  <div className="relative w-full h-full">
-                    {/* Leaflet-Like Static OSM Map image inside Viewfinder for perfect real-time feedback */}
-                    <img 
-                      src={`https://basemaps.cartocdn.com/light_all/15/${Math.floor(((longitude + 180) / 360) * Math.pow(2, 15))}/${Math.floor(((1 - Math.log(Math.tan((latitude * Math.PI) / 180) + 1 / Math.cos((latitude * Math.PI) / 180)) / Math.PI) / 2) * Math.pow(2, 15))}.png`}
-                      alt="Mini Live Map"
-                      className="w-full h-full object-cover"
-                      onError={(e) => {
-                        // If coordinates are invalid or fetch fails, fallback to simple placeholder
-                        (e.target as HTMLImageElement).src = "https://images.unsplash.com/photo-1524661135-423995f22d0b?auto=format&fit=crop&q=80&w=200";
-                      }}
-                    />
-                    
-                    {/* Red Pin placed precisely in the center */}
-                    <div className="absolute top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 flex flex-col items-center">
-                      <div className="w-2.5 h-2.5 bg-red-500 border border-white rounded-full shadow-lg"></div>
-                      <div className="w-1 h-2.5 bg-red-500 border-x border-white rounded-b"></div>
-                    </div>
-
-                    {/* Google Watermark mockup in map */}
-                    <div className="absolute bottom-1.5 left-1.5 px-1 bg-white/70 backdrop-blur-[1px] border border-black/5 rounded-[1px] flex gap-[0.5px] items-center text-[8px] font-black tracking-tighter shadow-sm select-none">
-                      <span className="text-[#4285F4]">G</span>
-                      <span className="text-[#EA4335]">o</span>
-                      <span className="text-[#FBBC05]">o</span>
-                      <span className="text-[#4285F4]">g</span>
-                      <span className="text-[#34A853]">l</span>
-                      <span className="text-[#EA4335]">e</span>
-                    </div>
-                  </div>
+                {/* 2. Mini Map Overlay (Bottom-Right) - Live Leaflet Map centering precisely at coordinates */}
+                <div className="absolute bottom-4 right-4 z-20 overflow-hidden w-[110px] h-[110px] border border-white/20 rounded shadow-lg bg-zinc-900">
+                  <MiniMap latitude={latitude} longitude={longitude} />
                 </div>
 
                 {/* 3. Text Overlay Stack (Bottom-Left) */}
@@ -597,41 +943,42 @@ export default function App() {
                     {/* Date details */}
                     <div className="flex items-center gap-1">
                       <span>
-                        {new Date(liveTime).toLocaleDateString("en-US", { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+                        {new Date(liveTime + (customTimezoneOffset * 60000)).toLocaleDateString("id-ID", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long", year: "numeric" })}
                       </span>
                       <span>
-                        {new Date(liveTime).toLocaleTimeString("en-US", { hour12: false })}
+                        {new Date(liveTime + (customTimezoneOffset * 60000)).toLocaleTimeString("id-ID", { timeZone: "UTC", hour12: false })}
                       </span>
                       <span className="text-zinc-300 font-bold text-[8px] tracking-wider">
                         {(() => {
-                           const min = -new Date().getTimezoneOffset();
-                           return `GMT${min >= 0 ? "+" : "-"}${Math.floor(Math.abs(min)/60).toString().padStart(2, "0")}:${(Math.abs(min)%60).toString().padStart(2, "0")}`;
+                           const sign = customTimezoneOffset >= 0 ? "+" : "-";
+                           const hours = Math.floor(Math.abs(customTimezoneOffset) / 60);
+                           const mins = Math.abs(customTimezoneOffset) % 60;
+                           return `GMT${sign}${hours.toString().padStart(2, "0")}:${mins.toString().padStart(2, "0")}`;
                         })()}
                       </span>
                     </div>
 
                     {/* Coords */}
-                    <div className="text-zinc-300 font-mono tracking-wide flex items-center gap-1.5">
-                      <MapPin className="w-2.5 h-2.5 text-red-500 shrink-0" />
-                      <span>{latitude.toFixed(6)} {longitude.toFixed(6)}</span>
-                    </div>
-
-                    {/* Geocoded Address elements */}
+                    <div className="text-zinc-300 font-mono tracking-wide flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      
+                      {/* Geocoded Address elements */}
                     {addressLoading ? (
                       <div className="text-zinc-400 text-[8px] tracking-widest animate-pulse uppercase">Locating...</div>
                     ) : (
-                      <div className="text-zinc-200 capitalize">
-                        {formatAddressLines(address).map((line, idx) => (
-                          <div key={idx} className="truncate">{line}</div>
-                        ))}
+                      <div className="text-zinc-200 flex flex-col gap-0.5">
+                        <div className="font-bold text-white text-[10px] uppercase">             
+                          {address.displayName ? address.displayName.split(',')[0] : (address.road || "Custom Location")}
+                        </div>
+                        <div className="text-[8px] text-zinc-300 leading-normal normal-case">
+                          {address.displayName || formatAddressLines(address).join(', ')}
+                        </div>
                       </div>
                     )}
-
-                    {/* Custom user attendance tag */}
-                    <div className="pt-0.5 text-white font-semibold tracking-wider uppercase text-[10px] flex items-center gap-1">
-                      <Tag className="w-3 h-3 text-red-500" />
-                      <span>{customNote}</span>
+                      <span className="font-bold">{latitude.toFixed(6)}</span>
+                      <span className="font-bold">{longitude.toFixed(6)}</span>
                     </div>
+
+                    {/* No custom user attendance tag (Compass/Tag features removed) */}
 
                   </div>
                 </div>
@@ -655,35 +1002,7 @@ export default function App() {
               {/* SHUTTER BAR / TRIGGER AREA */}
               <div className="bg-zinc-950 p-6 flex flex-col gap-4 border-t border-zinc-900">
                 
-                {/* Note inline editing & Heading controller (for simulation) */}
-                <div className="flex gap-3 items-center">
-                  <div className="flex-1 flex bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 items-center gap-2">
-                    <Tag className="w-3.5 h-3.5 text-zinc-400" />
-                    <input 
-                      type="text" 
-                      value={customNote}
-                      onChange={(e) => setCustomNote(e.target.value)}
-                      placeholder="Attendance Tag (e.g., Abesensi)"
-                      className="flex-1 bg-transparent border-0 outline-none p-0 text-xs text-slate-200 placeholder-zinc-500 font-medium"
-                    />
-                  </div>
 
-                  {/* Manual Compass rotation adjuster if device orientation isn't supported */}
-                  <div className="flex bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 items-center gap-2 max-w-[140px]">
-                    <CompassIcon className="w-3.5 h-3.5 text-zinc-400" />
-                    <div className="flex flex-col text-left">
-                      <span className="text-[8px] text-zinc-500 font-bold uppercase tracking-wider">Compass Dir</span>
-                      <input 
-                        type="range" 
-                        min="0" 
-                        max="359" 
-                        value={heading}
-                        onChange={(e) => setHeading(parseInt(e.target.value))}
-                        className="w-16 h-1 bg-zinc-800 accent-white rounded-lg cursor-pointer"
-                      />
-                    </div>
-                  </div>
-                </div>
 
                 {/* Shutter primary controls layout */}
                 <div className="flex justify-between items-center px-4">
@@ -734,50 +1053,6 @@ export default function App() {
 
                 </div>
 
-                {/* Simulated testing mode info line */}
-                {!hasCameraAccess && (
-                  <div className="px-3 py-2.5 bg-zinc-900 border border-zinc-800 rounded-xl flex items-start gap-2.5 text-left">
-                    <Info className="w-4 h-4 text-zinc-400 shrink-0 mt-0.5" />
-                    <div className="space-y-1">
-                      <h4 className="text-[10px] text-zinc-200 font-bold uppercase tracking-wider">Simulated Viewport Active</h4>
-                      <p className="text-[10px] text-zinc-400 leading-normal">
-                        Using coordinates to overlay location details. You can import any custom background image below or switch scenes in the **Controls** tab!
-                      </p>
-                      
-                      {/* Upload user image for background testing */}
-                      <div className="pt-1.5 flex gap-2">
-                        <button 
-                          onClick={() => backdropInputRef.current?.click()}
-                          className="px-2.5 py-1 rounded bg-white hover:bg-zinc-200 text-[9px] text-black font-bold flex items-center gap-1 transition-colors uppercase tracking-tight"
-                        >
-                          <Upload className="w-3 h-3" />
-                          Upload Custom Backdrop
-                        </button>
-                        <input 
-                          type="file" 
-                          ref={backdropInputRef}
-                          onChange={handleBackdropUpload}
-                          accept="image/*"
-                          className="hidden" 
-                        />
-                        {customBackdropUrl && (
-                          <button 
-                            onClick={() => {
-                              setCustomBackdropUrl(null);
-                              setHasCameraAccess(true);
-                              startCamera();
-                            }}
-                            className="px-2.5 py-1 rounded bg-red-950/40 hover:bg-red-900/40 border border-red-900/30 text-[9px] text-red-400 font-semibold flex items-center gap-1 transition-colors uppercase"
-                          >
-                            <X className="w-3 h-3" />
-                            Clear
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
-
               </div>
 
             </div>
@@ -791,20 +1066,6 @@ export default function App() {
                   <ImageIcon className="w-4 h-4 text-white" />
                   <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-300">Saved Gallery Store</h3>
                 </div>
-                {savedPhotos.length > 0 && (
-                  <button 
-                    onClick={async () => {
-                      if (confirm("Are you sure you want to permanently empty your timestamp gallery?")) {
-                        await clearAllPhotos();
-                        refreshGallery();
-                      }
-                    }}
-                    className="text-[10px] text-zinc-400 hover:text-white font-semibold flex items-center gap-1 transition-colors px-2 py-1 rounded hover:bg-zinc-900 border border-zinc-800"
-                  >
-                    <Trash2 className="w-3 h-3" />
-                    Clear All
-                  </button>
-                )}
               </div>
 
               {/* Photos Grid */}
@@ -838,9 +1099,8 @@ export default function App() {
                           className="w-full h-full object-cover transition-transform group-hover:scale-105 duration-300"
                         />
                         <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/30 to-transparent p-3 flex flex-col justify-end text-left">
-                          <p className="text-white text-[10px] font-bold tracking-wide flex items-center gap-1">
-                            <Tag className="w-2.5 h-2.5 text-red-500" />
-                            <span className="truncate">{photo.customNote}</span>
+                          <p className="text-white text-[10px] font-bold tracking-wide">
+                            <span>Check-in Entry</span>
                           </p>
                           <p className="text-[8px] text-zinc-400 mt-0.5">
                             {new Date(photo.timestamp).toLocaleDateString()}
@@ -893,42 +1153,81 @@ export default function App() {
 
               {/* Coordinates Editor */}
               <div className="space-y-3 border-t border-zinc-900 pt-5">
-                <div className="flex items-center gap-2">
-                  <MapIcon className="w-4 h-4 text-white" />
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-300">Custom Coordinates Override</h3>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <MapIcon className="w-4 h-4 text-white" />
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-300">Custom Location / Coordinates</h3>
+                  </div>
+                  {isManualLocation && (
+                    <span className="px-2 py-0.5 rounded-full text-[8px] font-bold bg-white text-black uppercase tracking-wider animate-pulse">OVERRIDDEN</span>
+                  )}
                 </div>
                 <p className="text-[10px] text-zinc-500 leading-normal">
-                  Input custom GPS coordinates to test the automated geocoding engine. Address lines will automatically translate based on OpenStreetMap's geocoding API!
+                  Type any place name or address to search, paste raw coordinates (e.g. <span className="font-mono text-zinc-400">-5.46274, 122.61053</span>), or paste a full Google Maps URL.
                 </p>
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1.5">
-                    <label className="text-[9px] text-zinc-500 font-bold uppercase tracking-wider">Latitude</label>
+                <div className="space-y-2">
+                  <div className="relative">
                     <input 
                       type="text" 
-                      value={manualLat}
-                      onChange={(e) => setManualLat(e.target.value)}
-                      placeholder="-4.018496"
-                      className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs font-mono outline-none focus:border-zinc-400 text-white"
+                      value={manualLocationInput}
+                      onChange={(e) => setManualLocationInput(e.target.value)}
+                      placeholder="e.g. Jakarta, or -5.46274, 122.61053"
+                      className="w-full bg-zinc-900 border border-zinc-800 rounded-xl pl-3 pr-10 py-2.5 text-xs font-mono outline-none focus:border-zinc-400 text-white placeholder-zinc-600"
                     />
+                    {manualLocationInput && (
+                      <button 
+                        onClick={() => setManualLocationInput("")}
+                        className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-white"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    )}
                   </div>
-                  <div className="space-y-1.5">
-                    <label className="text-[9px] text-zinc-500 font-bold uppercase tracking-wider">Longitude</label>
-                    <input 
-                      type="text" 
-                      value={manualLng}
-                      onChange={(e) => setManualLng(e.target.value)}
-                      placeholder="122.500320"
-                      className="w-full bg-zinc-900 border border-zinc-800 rounded-xl px-3 py-2 text-xs font-mono outline-none focus:border-zinc-400 text-white"
-                    />
+                  
+                  <div className="flex gap-2">
+                    <button 
+                      onClick={() => handleSearchLocation(manualLocationInput)}
+                      disabled={searchLoading || !manualLocationInput.trim()}
+                      className="flex-1 py-2 bg-zinc-900 hover:bg-zinc-850 border border-zinc-800 hover:border-zinc-750 disabled:opacity-50 text-xs font-bold text-slate-200 rounded-xl flex items-center justify-center gap-1.5 transition-all uppercase tracking-wider"
+                    >
+                      {searchLoading ? (
+                        <>
+                          <div className="w-3.5 h-3.5 border-2 border-slate-300 border-t-transparent rounded-full animate-spin"></div>
+                          <span>Searching...</span>
+                        </>
+                      ) : (
+                        <>
+                          <Search className="w-3.5 h-3.5 text-zinc-400" />
+                          <span>Search Place</span>
+                        </>
+                      )}
+                    </button>
+                    <button 
+                      onClick={applyManualCoords}
+                      disabled={!manualLocationInput.trim()}
+                      className="flex-1 py-2 bg-white hover:bg-zinc-200 disabled:opacity-50 text-xs font-bold text-black rounded-xl flex items-center justify-center gap-1.5 transition-all uppercase tracking-wider"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      <span>Apply Coords</span>
+                    </button>
                   </div>
                 </div>
-                <button 
-                  onClick={applyManualCoords}
-                  className="w-full py-2 bg-white hover:bg-zinc-200 text-xs font-bold text-black rounded-xl flex items-center justify-center gap-1.5 transition-all uppercase tracking-wider"
-                >
-                  <Check className="w-4 h-4" />
-                  Apply Custom Location
-                </button>
+
+                <div className="text-[10px] space-y-1.5 font-mono text-zinc-500 bg-zinc-950/50 p-2.5 rounded-xl border border-zinc-900/50 mt-1">
+                  <div className="flex justify-between items-center text-zinc-400 border-b border-zinc-900 pb-1 text-[8px] uppercase tracking-wider">
+                    <span>Saved Location Data (Backend)</span>
+                    <span className="text-emerald-500 font-bold uppercase">{isManualLocation ? "Custom" : "Live GPS"}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>LATITUDE:</span>
+                    <span className="text-zinc-300 font-bold">{latitude.toFixed(6)}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span>LONGITUDE:</span>
+                    <span className="text-zinc-300 font-bold">{longitude.toFixed(6)}</span>
+                  </div>
+                </div>
+
                 {isManualLocation && (
                   <button 
                     onClick={() => {
@@ -936,124 +1235,143 @@ export default function App() {
                       // Set back to default
                       setLatitude(DEFAULT_LAT);
                       setLongitude(DEFAULT_LNG);
-                      setManualLat(DEFAULT_LAT.toString());
-                      setManualLng(DEFAULT_LNG.toString());
+                      setManualLocationInput("");
                     }}
-                    className="w-full py-1 text-red-500 hover:text-red-400 text-[10px] font-semibold text-center transition-all uppercase tracking-wider"
+                    className="w-full py-2 border border-dashed border-red-950 hover:bg-red-950/20 text-red-400 hover:text-red-300 text-[9px] font-bold text-center transition-all uppercase tracking-wider rounded-xl"
                   >
-                    Reset to Default (GPS Live tracking)
+                    Reset to Live GPS Tracker
                   </button>
                 )}
               </div>
 
-              {/* Hardware / Resolution Setting */}
+              {/* Custom Date & Time Overrides */}
               <div className="space-y-3 border-t border-zinc-900 pt-5">
-                <div className="flex items-center gap-2">
-                  <Smartphone className="w-4 h-4 text-white" />
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-300">Camera Resolution Profile</h3>
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Clock className="w-4 h-4 text-white" />
+                    <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-300">Custom Date, Time & Timezone</h3>
+                  </div>
+                  {isCustomDateTime && (
+                    <span className="px-2 py-0.5 rounded-full text-[8px] font-bold bg-white text-black uppercase tracking-wider animate-pulse">CUSTOM TIME</span>
+                  )}
                 </div>
-                <div className="flex gap-2">
-                  <button 
-                    onClick={() => setCameraResolution("high")}
-                    className={`flex-1 p-3 rounded-2xl border text-center transition-all ${cameraResolution === "high" ? "bg-zinc-900 border-zinc-400 text-white" : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:border-zinc-700"}`}
-                  >
-                    <div className="text-xs font-bold">1080p Portrait</div>
-                    <div className="text-[8px] text-zinc-500 font-mono mt-0.5">High Detail Stamping</div>
-                  </button>
-                  <button 
-                    onClick={() => setCameraResolution("low")}
-                    className={`flex-1 p-3 rounded-2xl border text-center transition-all ${cameraResolution === "low" ? "bg-zinc-900 border-zinc-400 text-white" : "bg-zinc-900 border-zinc-800 text-zinc-400 hover:border-zinc-700"}`}
-                  >
-                    <div className="text-xs font-bold">720p Mobile</div>
-                    <div className="text-[8px] text-zinc-500 font-mono mt-0.5">Fast Processing</div>
-                  </button>
-                </div>
-              </div>
+                <p className="text-[10px] text-zinc-500 leading-normal">
+                  Override the real system time to stamp a custom date, time, and timezone offset on your photos.
+                </p>
 
+                <div className="flex items-center justify-between p-3.5 bg-zinc-900 border border-zinc-850 rounded-2xl">
+                  <div className="space-y-0.5">
+                    <div className="text-xs font-bold text-white">Enable Custom Timestamp</div>
+                    <div className="text-[9px] text-zinc-500">Override the real live system clock</div>
+                  </div>
+                  <button 
+                    onClick={() => {
+                      const nextState = !isCustomDateTime;
+                      setIsCustomDateTime(nextState);
+                      if (nextState) {
+                        // Initialize with current local time shifted to current timezone offset
+                        const { dateStr, timeStr } = getLocalDateTimeStrings(Date.now(), customTimezoneOffset);
+                        setCustomDateInput(dateStr);
+                        setCustomTimeInput(timeStr);
+                        const epoch = parseCustomDateTimeToEpoch(dateStr, timeStr, customTimezoneOffset);
+                        setCustomTimeDifference(epoch - Date.now());
+                        setLiveTime(epoch);
+                      } else {
+                        setCustomTimeDifference(0);
+                        setLiveTime(Date.now());
+                      }
+                    }}
+                    className={`relative w-10 h-6 rounded-full transition-colors duration-200 outline-none ${isCustomDateTime ? "bg-white" : "bg-zinc-800"}`}
+                  >
+                    <span className={`absolute top-1 left-1 w-4 h-4 rounded-full transition-transform duration-200 ${isCustomDateTime ? "translate-x-4 bg-black" : "bg-zinc-500"}`} />
+                  </button>
+                </div>
+
+                {isCustomDateTime && (
+                  <div className="space-y-3 p-3.5 bg-zinc-900 border border-zinc-800 rounded-2xl animate-fadeIn">
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <label className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider">Custom Date</label>
+                        <input 
+                          type="date" 
+                          value={customDateInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setCustomDateInput(val);
+                            const epoch = parseCustomDateTimeToEpoch(val, customTimeInput, customTimezoneOffset);
+                            setCustomTimeDifference(epoch - Date.now());
+                            setLiveTime(epoch);
+                          }}
+                          className="w-full bg-zinc-950 border border-zinc-850 rounded-xl px-2.5 py-2 text-xs font-mono text-white outline-none focus:border-zinc-500"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider">Custom Time</label>
+                        <input 
+                          type="time" 
+                          step="1"
+                          value={customTimeInput}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            setCustomTimeInput(val);
+                            const epoch = parseCustomDateTimeToEpoch(customDateInput, val, customTimezoneOffset);
+                            setCustomTimeDifference(epoch - Date.now());
+                            setLiveTime(epoch);
+                          }}
+                          className="w-full bg-zinc-950 border border-zinc-850 rounded-xl px-2.5 py-2 text-xs font-mono text-white outline-none focus:border-zinc-500"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="space-y-1">
+                      <label className="text-[10px] text-zinc-400 font-bold uppercase tracking-wider">Timezone (GMT Offset)</label>
+                      <select 
+                        value={customTimezoneOffset}
+                        onChange={(e) => {
+                          const offset = Number(e.target.value);
+                          setCustomTimezoneOffset(offset);
+                          const epoch = parseCustomDateTimeToEpoch(customDateInput, customTimeInput, offset);
+                          setCustomTimeDifference(epoch - Date.now());
+                          setLiveTime(epoch);
+                        }}
+                        className="w-full bg-zinc-950 border border-zinc-850 rounded-xl px-2.5 py-2 text-xs font-sans text-white outline-none focus:border-zinc-500"
+                      >
+                        {POPULAR_TIMEZONES.map((tz) => (
+                          <option key={tz.offset} value={tz.offset}>{tz.name}</option>
+                        ))}
+                        {!POPULAR_TIMEZONES.some(t => t.offset === customTimezoneOffset) && (
+                          <option value={customTimezoneOffset}>
+                            Custom Offset ({customTimezoneOffset >= 0 ? "+" : ""}{Math.floor(customTimezoneOffset/60)}h {Math.abs(customTimezoneOffset)%60}m)
+                          </option>
+                        )}
+                      </select>
+                    </div>
+                    
+                    <div className="flex justify-between items-center text-[9px] text-zinc-500 pt-1 font-mono">
+                      <span>Simulated Offset: {customTimezoneOffset >= 0 ? "+" : ""}{customTimezoneOffset} minutes</span>
+                      <button 
+                        onClick={() => {
+                          const sysOffset = -new Date().getTimezoneOffset();
+                          setCustomTimezoneOffset(sysOffset);
+                          const { dateStr, timeStr } = getLocalDateTimeStrings(Date.now(), sysOffset);
+                          setCustomDateInput(dateStr);
+                          setCustomTimeInput(timeStr);
+                          const epoch = parseCustomDateTimeToEpoch(dateStr, timeStr, sysOffset);
+                          setCustomTimeDifference(epoch - Date.now());
+                          setLiveTime(epoch);
+                        }}
+                        className="text-white hover:underline uppercase text-[8px] tracking-wider font-bold"
+                      >
+                        Reset to System Time
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
-          {/* DOCUMENTATION / PWA GUIDE TAB */}
-          {activeTab === "docs" && (
-            <div className="flex-1 overflow-y-auto bg-zinc-950 text-left p-5 space-y-6 pb-12">
-              
-              {/* PWA Direct Installation Card */}
-              <div className="p-4 rounded-3xl bg-zinc-900 border border-zinc-800 space-y-3">
-                <div className="flex items-center gap-2">
-                  <Smartphone className="w-5 h-5 text-white" />
-                  <h3 className="text-sm font-bold tracking-tight text-white">Install Directly as Mobile App</h3>
-                </div>
-                <p className="text-[11px] text-zinc-300 leading-relaxed">
-                  This application is a Progressive Web App (PWA). You can install it on any iOS or Android device directly from the browser — it will create a high-contrast camera icon on your home screen and run in an immersive standalone mobile frame!
-                </p>
-                <div className="space-y-2 pt-1">
-                  <h4 className="text-[10px] text-zinc-200 font-bold uppercase tracking-wider">Installation Steps:</h4>
-                  <ul className="text-[10px] text-zinc-400 space-y-1.5 list-disc pl-4 leading-normal">
-                    <li>
-                      <strong className="text-zinc-200">On Android (Chrome/Edge):</strong> Tap the three dots menu in the browser bar and select <span className="text-white font-semibold">"Install App"</span> or <span className="text-white font-semibold">"Add to Home Screen"</span>.
-                    </li>
-                    <li>
-                      <strong className="text-zinc-200">On iOS (Safari):</strong> Tap the <span className="text-white font-semibold">"Share"</span> button (box with an arrow pointing up) and select <span className="text-white font-semibold">"Add to Home Screen"</span>.
-                    </li>
-                  </ul>
-                </div>
-              </div>
 
-              {/* APK Compilation Instructions */}
-              <div className="space-y-3">
-                <div className="flex items-center gap-2">
-                  <FileText className="w-4 h-4 text-white" />
-                  <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-300">Compile directly to a Native APK</h3>
-                </div>
-                <p className="text-[11px] text-zinc-400 leading-relaxed">
-                  To packaging this web app into a physical `.apk` file for easy direct installation on any smartphone, the industry standard is to use **Capacitor**.
-                </p>
-                
-                <div className="space-y-3 pt-1">
-                  <div className="space-y-1">
-                    <h4 className="text-[10px] text-zinc-300 font-bold uppercase tracking-wider">1. Initialize Capacitor in this project</h4>
-                    <pre className="bg-zinc-900 border border-zinc-800 p-2.5 rounded-xl text-[9px] font-mono text-zinc-300 overflow-x-auto">
-                      {`# Install core tools
-npm install @capacitor/core @capacitor/cli
-
-# Initialize your app name and ID
-npx cap init "Camera Timestamp" "com.cameratimestamp.app" --web-dir=dist`}
-                    </pre>
-                  </div>
-
-                  <div className="space-y-1">
-                    <h4 className="text-[10px] text-zinc-300 font-bold uppercase tracking-wider">2. Add the Android Platform</h4>
-                    <pre className="bg-zinc-900 border border-zinc-800 p-2.5 rounded-xl text-[9px] font-mono text-zinc-300 overflow-x-auto">
-                      {`# Install android package
-npm install @capacitor/android
-
-# Create native Android project
-npx cap add android`}
-                    </pre>
-                  </div>
-
-                  <div className="space-y-1">
-                    <h4 className="text-[10px] text-zinc-300 font-bold uppercase tracking-wider">3. Sync changes & Compile APK</h4>
-                    <pre className="bg-zinc-900 border border-zinc-800 p-2.5 rounded-xl text-[9px] font-mono text-zinc-300 overflow-x-auto">
-                      {`# Build files
-npm run build
-
-# Sync assets to Android studio project
-npx cap sync
-
-# Open Android Studio to build & download your APK
-npx cap open android`}
-                    </pre>
-                  </div>
-
-                  <p className="text-[9px] text-zinc-500 leading-normal">
-                    *Tip: You can also use online wrappers like LlamaCoder or Bubblewrap CLI to quickly build signed `.apk` binaries directly from the command line without opening Android Studio!*
-                  </p>
-                </div>
-              </div>
-
-            </div>
-          )}
 
         </div>
 
@@ -1086,14 +1404,6 @@ npx cap open android`}
           >
             <Settings className="w-4 h-4" />
             <span className="text-[8px] font-bold uppercase tracking-wider">Controls</span>
-          </button>
-
-          <button 
-            onClick={() => setActiveTab("docs")}
-            className={`flex flex-col items-center gap-1 py-1.5 px-3.5 rounded-xl transition-all ${activeTab === "docs" ? "text-white bg-zinc-900 border border-zinc-800 scale-105" : "text-zinc-500 hover:text-zinc-350"}`}
-          >
-            <Info className="w-4 h-4" />
-            <span className="text-[8px] font-bold uppercase tracking-wider">APK Guide</span>
           </button>
         </div>
 
@@ -1135,26 +1445,67 @@ npx cap open android`}
               </button>
             </div>
 
-            {/* Modal Main Img Display */}
-            <div className="flex-1 flex items-center justify-center p-2 max-h-[70vh]">
-              <div className="relative shadow-2xl rounded-2xl overflow-hidden border border-zinc-800 max-h-full">
-                <img 
-                  src={selectedPhoto.stampedImageUri} 
-                  alt="Full Stamped Capture" 
-                  className="max-h-[60vh] md:max-h-[55vh] object-contain rounded-2xl"
-                />
+            {/* Modal Main Img Display - Same size and same content layout as in camera viewfinder */}
+            <div className="flex-1 relative bg-black flex items-center justify-center overflow-hidden w-full my-3 rounded-2xl border border-zinc-800">
+              {/* Background: Captured raw base image (or stamped image as fallback) */}
+              <img 
+                src={selectedPhoto.baseImageUri || selectedPhoto.stampedImageUri} 
+                alt="Full Stamped Capture" 
+                className="w-full h-full object-cover"
+              />
+
+              {/* Mini Map Overlay (Bottom-Right) - Live Leaflet Map centering precisely at coordinates */}
+              <div className="absolute bottom-4 right-4 z-20 overflow-hidden w-[110px] h-[110px] border border-white/20 rounded shadow-lg bg-zinc-900">
+                <MiniMap latitude={selectedPhoto.latitude} longitude={selectedPhoto.longitude} />
+              </div>
+
+              {/* Text Overlay Stack (Bottom-Left) */}
+              <div className="absolute bottom-4 left-4 z-20 text-left max-w-[60%] font-sans select-none pointer-events-none drop-shadow-xl">
+                {/* Subtle black backing to ensure total legibility on pure white photos */}
+                <div className="space-y-0.5 text-white font-medium text-[9px] leading-snug drop-shadow-[0_2px_2px_rgba(0,0,0,0.95)]">
+                  
+                  {/* Date details */}
+                  <div className="flex items-center gap-1">
+                    <span>
+                      {new Date(selectedPhoto.timestamp + (customTimezoneOffset * 60000)).toLocaleDateString("id-ID", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long", year: "numeric" })}
+                    </span>
+                    <span>
+                      {new Date(selectedPhoto.timestamp + (customTimezoneOffset * 60000)).toLocaleTimeString("id-ID", { timeZone: "UTC", hour12: false })}
+                    </span>
+                    <span className="text-zinc-300 font-bold text-[8px] tracking-wider">
+                      {(() => {
+                         const sign = customTimezoneOffset >= 0 ? "+" : "-";
+                         const hours = Math.floor(Math.abs(customTimezoneOffset) / 60);
+                         const mins = Math.abs(customTimezoneOffset) % 60;
+                         return `GMT${sign}${hours.toString().padStart(2, "0")}:${mins.toString().padStart(2, "0")}`;
+                      })()}
+                    </span>
+                  </div>
+
+                  {/* Coords */}
+                  <div className="text-zinc-300 font-mono tracking-wide flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    {/* Geocoded Address elements */}
+                    <div className="text-zinc-200 flex flex-col gap-0.5">
+                      <div className="font-bold text-white text-[10px] uppercase">             
+                        {selectedPhoto.address.displayName ? selectedPhoto.address.displayName.split(',')[0] : (selectedPhoto.address.road || "Custom Location")}
+                      </div>
+                      <div className="text-[8px] text-zinc-300 leading-normal normal-case">
+                        {selectedPhoto.address.displayName || formatAddressLines(selectedPhoto.address).join(', ')}
+                      </div>
+                    </div>
+                    <span className="font-bold">{selectedPhoto.latitude.toFixed(6)}</span>
+                    <span className="font-bold">{selectedPhoto.longitude.toFixed(6)}</span>
+                  </div>
+
+                </div>
               </div>
             </div>
 
             {/* Modal Actions Footer */}
             <div className="bg-zinc-900 border border-zinc-800 p-5 rounded-3xl space-y-4 mb-4">
               <div className="text-left space-y-1">
-                <div className="flex items-center gap-1.5">
-                  <Tag className="w-3.5 h-3.5 text-red-500" />
-                  <span className="text-xs font-bold text-white uppercase tracking-wider">{selectedPhoto.customNote}</span>
-                </div>
                 <p className="text-[10px] text-zinc-400 leading-relaxed font-mono">
-                  Coordinates: {selectedPhoto.latitude.toFixed(6)}, {selectedPhoto.longitude.toFixed(6)}
+                  Coordinates: {selectedPhoto.address.displayName ? selectedPhoto.address.displayName.split(',')[0] : (selectedPhoto.address.road || "Custom Location")}
                 </p>
                 <p className="text-[10px] text-zinc-500 leading-normal truncate">
                   {selectedPhoto.address.displayName}
@@ -1173,7 +1524,7 @@ npx cap open android`}
 
                 {/* Share Button */}
                 <button 
-                  onClick={() => sharePhotoFile(selectedPhoto)}
+                  onClick={() => setSharingPhoto(selectedPhoto)}
                   className="py-3 px-5 bg-zinc-950 hover:bg-zinc-900 border border-zinc-800 active:scale-95 text-zinc-300 hover:text-white rounded-xl flex items-center justify-center gap-1.5 transition-all"
                   title="Share Photo"
                 >
@@ -1183,6 +1534,147 @@ npx cap open android`}
               </div>
             </div>
 
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* CUSTOM SAFE DELETE CONFIRMATION DIALOG */}
+      <AnimatePresence>
+        {photoToDeleteId && (
+          <motion.div 
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="absolute inset-0 bg-black/80 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+          >
+            <motion.div 
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="bg-zinc-950 border border-zinc-800 p-6 rounded-3xl max-w-sm w-full text-center space-y-5 shadow-2xl"
+            >
+              <div className="w-12 h-12 rounded-full bg-red-950/40 border border-red-900/30 flex items-center justify-center mx-auto text-red-400">
+                <Trash2 className="w-5 h-5 animate-pulse" />
+              </div>
+              <div className="space-y-1.5">
+                <h3 className="text-sm font-bold text-white uppercase tracking-wider">Delete Photo?</h3>
+                <p className="text-xs text-zinc-400 leading-relaxed">
+                  Are you sure you want to permanently delete this photo from your gallery? This cannot be undone.
+                </p>
+              </div>
+              <div className="flex gap-3">
+                <button 
+                  onClick={() => setPhotoToDeleteId(null)}
+                  className="flex-1 py-2.5 bg-zinc-900 border border-zinc-800 text-xs font-bold uppercase text-zinc-300 rounded-xl hover:bg-zinc-850 hover:text-white transition-all"
+                >
+                  Cancel
+                </button>
+                <button 
+                  onClick={confirmDeletePhoto}
+                  className="flex-1 py-2.5 bg-red-600 text-xs font-bold uppercase text-white rounded-xl hover:bg-red-500 transition-all shadow-lg shadow-red-900/20"
+                >
+                  Delete
+                </button>
+              </div>
+            </motion.div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* CUSTOM DIRECT SHARE FOR WHATSAPP & INSTAGRAM */}
+      <AnimatePresence>
+        {sharingPhoto && (
+          <motion.div 
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            className="absolute inset-0 bg-black/90 backdrop-blur-sm z-50 flex items-center justify-center p-4"
+          >
+            <motion.div 
+              initial={{ scale: 0.9, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.9, opacity: 0 }}
+              className="bg-zinc-950 border border-zinc-800 p-6 rounded-3xl max-w-sm w-full space-y-5 shadow-2xl"
+            >
+              <div className="text-center space-y-1">
+                <h3 className="text-sm font-bold text-white uppercase tracking-wider">Direct Share</h3>
+                <p className="text-xs text-zinc-400">Choose your preferred sharing channel</p>
+              </div>
+
+              <div className="space-y-4">
+                {/* WhatsApp Section */}
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#25D366] uppercase tracking-wider">
+                    <span className="w-2 h-2 rounded-full bg-[#25D366]"></span>
+                    WhatsApp Share
+                  </div>
+                  <div className="grid grid-cols-1 gap-2">
+                    <button 
+                      onClick={() => {
+                        const text = `Check-in Stamp Captured! 📸\n📅 Date: ${new Date(sharingPhoto.timestamp + (customTimezoneOffset * 60000)).toLocaleDateString("id-ID", { timeZone: "UTC", weekday: "long", day: "numeric", month: "long", year: "numeric" })}\n⏰ Time: ${new Date(sharingPhoto.timestamp + (customTimezoneOffset * 60000)).toLocaleTimeString("id-ID", { timeZone: "UTC", hour12: false })}\n📍 Location: ${sharingPhoto.latitude.toFixed(6)}, ${sharingPhoto.longitude.toFixed(6)}\n🏠 Address: ${sharingPhoto.address.displayName || "Custom Location"}\n📝 Note: ${sharingPhoto.customNote || "None"}`;
+                        window.open(`https://api.whatsapp.com/send?text=${encodeURIComponent(text)}`, "_blank");
+                      }}
+                      className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-[#25D366]/10 border border-[#25D366]/20 hover:bg-[#25D366]/20 text-[#25D366] text-xs font-bold rounded-xl transition-all"
+                    >
+                      <Share2 className="w-3.5 h-3.5" />
+                      Send Details to WhatsApp
+                    </button>
+                    <button 
+                      onClick={() => copyImageToClipboard(sharingPhoto.stampedImageUri)}
+                      className="w-full flex items-center justify-center gap-2 py-2.5 px-3 bg-zinc-900 border border-zinc-800 hover:bg-zinc-850 text-zinc-300 text-xs font-bold rounded-xl transition-all"
+                    >
+                      {clipboardCopyStatus === "copying" ? (
+                        <span className="animate-pulse">Copying Image...</span>
+                      ) : clipboardCopyStatus === "success" ? (
+                        <span className="text-[#25D366] flex items-center gap-1">✓ Stamped Image Copied!</span>
+                      ) : (
+                        <>
+                          <ImageIcon className="w-3.5 h-3.5" />
+                          Copy Image to Clipboard
+                        </>
+                      )}
+                    </button>
+                  </div>
+                </div>
+
+                {/* Instagram Section */}
+                <div className="space-y-2 pt-2 border-t border-zinc-900">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-[#E1306C] uppercase tracking-wider">
+                    <span className="w-2 h-2 rounded-full bg-[#E1306C]"></span>
+                    Instagram Stories / Feed
+                  </div>
+                  <button 
+                    onClick={async () => {
+                      const copied = await copyImageToClipboard(sharingPhoto.stampedImageUri);
+                      if (copied) {
+                        alert("Stamped photo copied to clipboard! Opening Instagram so you can paste it directly into your Stories/Feed.");
+                        window.open("https://instagram.com", "_blank");
+                      }
+                    }}
+                    className="w-full flex items-center justify-center gap-2 py-3 px-3 bg-gradient-to-r from-[#833AB4] via-[#F56040] to-[#FCAF45] text-white text-xs font-bold rounded-xl hover:opacity-90 transition-all shadow-md"
+                  >
+                    {clipboardCopyStatus === "copying" ? (
+                      <span className="animate-pulse">Copying Image...</span>
+                    ) : (
+                      <>
+                        <Camera className="w-3.5 h-3.5" />
+                        Copy Image & Open Instagram
+                      </>
+                    )}
+                  </button>
+                  <p className="text-[10px] text-zinc-500 text-center leading-normal mt-1">
+                    Once Instagram opens, tap to create a Story or Post, and select "Paste" to insert your stamped photo!
+                  </p>
+                </div>
+              </div>
+
+              <button 
+                onClick={() => setSharingPhoto(null)}
+                className="w-full py-2.5 bg-zinc-900 hover:bg-zinc-850 border border-zinc-800 text-zinc-400 hover:text-white text-xs font-bold uppercase rounded-xl transition-all"
+              >
+                Close
+              </button>
+            </motion.div>
           </motion.div>
         )}
       </AnimatePresence>

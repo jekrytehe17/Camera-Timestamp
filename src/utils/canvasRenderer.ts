@@ -103,6 +103,7 @@ interface StampOptions {
   address: GeocodedAddress;
   customNote: string;
   timestamp: number;
+  timezoneOffset?: number; // offset in minutes, e.g., +420 for GMT+7
 }
 
 /**
@@ -153,13 +154,7 @@ export async function stampPhoto(
   ctx.fillStyle = bottomGrad;
   ctx.fillRect(0, srcHeight - gradHeight, srcWidth, gradHeight);
 
-  // Draw Compass in top-left
-  const compassRadius = 72 * scale;
-  const compassX = 40 * scale + compassRadius;
-  const compassY = 40 * scale + compassRadius;
-  drawCompass(ctx, compassX, compassY, compassRadius, options.heading);
-
-  // Draw Mini Map in bottom-right
+  // Mini Map is drawn in bottom-right (no compass top-left)
   const mapSize = 210 * scale;
   const mapX = srcWidth - mapSize - 40 * scale;
   const mapY = srcHeight - mapSize - 40 * scale;
@@ -209,24 +204,24 @@ export async function stampPhoto(
   const textLines: string[] = [];
 
   // Line 1: Day, Date, Time, GMT Timezone Offset
-  const dateObj = new Date(options.timestamp);
+  const offsetMin = options.timezoneOffset !== undefined ? options.timezoneOffset : -new Date().getTimezoneOffset();
+  const dateObj = new Date(options.timestamp + (offsetMin * 60000));
   const days = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
   const months = [
     "January", "February", "March", "April", "May", "June",
     "July", "August", "September", "October", "November", "December"
   ];
   
-  const dayName = days[dateObj.getDay()];
-  const dateNum = dateObj.getDate();
-  const monthName = months[dateObj.getMonth()];
-  const year = dateObj.getFullYear();
+  const dayName = days[dateObj.getUTCDay()];
+  const dateNum = dateObj.getUTCDate();
+  const monthName = months[dateObj.getUTCMonth()];
+  const year = dateObj.getUTCFullYear();
   
   // 24h Time formatting: HH:MM:SS
   const pad = (n: number) => n.toString().padStart(2, "0");
-  const timeStr = `${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}:${pad(dateObj.getSeconds())}`;
+  const timeStr = `${pad(dateObj.getUTCHours())}:${pad(dateObj.getUTCMinutes())}:${pad(dateObj.getUTCSeconds())}`;
   
   // Timezone Offset formatting: e.g., GMT+07:00 or GMT-05:30
-  const offsetMin = -dateObj.getTimezoneOffset();
   const offsetSign = offsetMin >= 0 ? "+" : "-";
   const offsetHours = Math.floor(Math.abs(offsetMin) / 60);
   const offsetMins = Math.abs(offsetMin) % 60;
@@ -234,17 +229,29 @@ export async function stampPhoto(
   
   textLines.push(`${dayName}, ${dateNum} ${monthName} ${year} ${timeStr} ${tzStr}`);
 
-  // Line 2: GPS Coordinates
-  textLines.push(`${options.latitude.toFixed(6)} ${options.longitude.toFixed(6)}`);
+  // Address Name
+  const addressName = options.address.displayName ? options.address.displayName.split(',')[0] : (options.address.road || "Custom Location");
+  textLines.push(addressName);
 
-  // Line 3 onwards: Geocoded Address Components
-  const addressParts = formatAddressLines(options.address);
-  textLines.push(...addressParts);
-
-  // Last Line: Custom note / Tag (e.g., Abesensi)
-  if (options.customNote) {
-    textLines.push(options.customNote);
+  // Address Detail Word Wrap
+  const addressDetail = options.address.displayName || formatAddressLines(options.address).join(', ');
+  const maxLineLength = 55;
+  const words = addressDetail.split(' ');
+  let currentLine = '';
+  for (const word of words) {
+    if ((currentLine + ' ' + word).length > maxLineLength) {
+      textLines.push(currentLine.trim());
+      currentLine = word;
+    } else {
+      currentLine = currentLine ? currentLine + ' ' + word : word;
+    }
   }
+  if (currentLine.trim()) {
+    textLines.push(currentLine);
+  }
+
+  // GPS Coordinates
+  textLines.push(`${options.latitude.toFixed(6)}   ${options.longitude.toFixed(6)}`);
 
   // Draw the text lines from the bottom up, or normally from the starting coordinate
   // The bottom of the text block should line up near the bottom of the map for design rhythm

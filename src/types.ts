@@ -25,6 +25,8 @@ export interface TimestampPhoto {
   customNote: string;
   // Full high-resolution stamped image data URI
   stampedImageUri: string;
+  // Raw base image data URI (without overlays)
+  baseImageUri?: string;
 }
 
 export interface LocationCoords {

@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">CameraGPSStamp</string>
+    <string name="title_activity_main">CameraGPSStamp</string>
+    <string name="package_name">com.jekrytehe.cameragpsstamp1</string>
+    <string name="custom_url_scheme">com.jekrytehe.cameragpsstamp1</string>
+</resources>
